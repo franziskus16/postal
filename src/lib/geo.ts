@@ -10,6 +10,7 @@ export interface PostboxProps {
   collection_times?: string
   note?: string
   colour?: string
+  checked?: string // última revisió a OSM, «AAAA-MM»
   country?: string
   // llocs on comprar segells
   kind?: 'tobacco' | 'post_office' | 'post_partner' | 'vending'

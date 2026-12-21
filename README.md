@@ -59,6 +59,19 @@ npx cap open ios        # Xcode → tria el teu iPhone → ▶
 - Icones i pantalla d'inici: `assets/` (segell riso amb la P). Si les canvies, torna a executar `npm run native:assets`.
 - Política de privacitat (la demanen les botigues): `https://francescgimenez.com/postal/privacy.html`.
 
+## Bústies que no hi són (avisos compartits)
+
+A la fitxa d'una bústia hi ha «No hi és». Amaga la bústia al teu mapa i, si ets al costat de la bústia, ho envia al servidor.
+Quan **5 persones diferents** ho diuen, la bústia s'amaga per a tothom. Si després algú hi deixa una carta («Sí, l'he deixada»), els avisos anteriors deixen de comptar.
+
+El servidor és `server/api.php` (PHP + SQLite, sense base de dades a configurar):
+
+1. Al hosting (p. ex. Hostinger → Gestor d'arxius), crea una carpeta, per exemple `public_html/postal-api/`, i puja-hi `server/api.php` i `server/.htaccess`.
+2. Comprova que `https://el-teu-domini/postal-api/api.php?action=hidden` torna `{"hidden":[],"threshold":5}`.
+3. Posa aquesta adreça a `api` de `src/about.ts` i publica.
+
+La base de dades es crea sola a `postal-api/data/` i el `.htaccess` impedeix descarregar-la. El nombre de persones es canvia a `HIDE_AFTER`.
+
 ## Cercadors (SEO)
 
 `npm run build` també genera, a partir de les dades reals, pàgines estàtiques per als cercadors (`scripts/seo/`):

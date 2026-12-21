@@ -3,11 +3,27 @@
 // Accepta tant GeoJSON (osmium export) com la resposta JSON d'Overpass.
 import { readFileSync, writeFileSync } from 'node:fs'
 
-const KEEP = ['operator', 'brand', 'ref', 'collection_times', 'note', 'colour']
+const KEEP = ['operator', 'brand', 'ref', 'collection_times', 'note', 'colour', 'checked']
+
+/**
+ * Última vegada que algú va revisar la bústia a OpenStreetMap, «AAAA-MM»:
+ * la data de comprovació explícita (check_date, survey:date…) o, si no n'hi ha, la de l'última edició.
+ */
+export function checkedOf(tags = {}) {
+  if (tags.checked) return tags.checked // ja ve de dades netes
+  const dates = [tags.check_date, tags['survey:date'], tags['check_date:collection_times'], tags.survey_date, tags['@timestamp']]
+    .map((d) => (typeof d === 'number' ? new Date(d * 1000).toISOString() : d))
+    .filter((d) => typeof d === 'string' && /^\d{4}(-\d{2})?/.test(d))
+    .map((d) => d.slice(0, 7))
+    .sort()
+  return dates.pop()
+}
 
 export function slimFeature(id, lng, lat, tags = {}) {
   const props = { id: String(id) }
   for (const k of KEEP) if (tags[k]) props[k] = tags[k]
+  const checked = checkedOf(tags)
+  if (checked) props.checked = checked
   if (!props.operator && props.brand) props.operator = props.brand
   delete props.brand
   // 6 decimals ≈ 10 cm: prou precisió i fitxer més petit

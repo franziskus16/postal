@@ -17,6 +17,8 @@ import { parseHours } from './lib/hours'
 import { departure, loadSent, loadSentDurable, saveSent, newId, iosWebNeedsHomeScreen, type SentItem, type MailKind, type Dest } from './lib/sent'
 import { fmtWhen, fmtDay, sentStatusText, postmarkOf } from './lib/sentText'
 import { arrivalWindow } from './lib/sent'
+import { sendReport, fetchHidden, sharedReports, type ReportResult } from './lib/reports'
+import { loadMissing, saveMissing, reportToOsm, osmNewNoteUrl, streetViewUrl, yearsSince } from './lib/missing'
 
 // Adreça pública de la web (la mateixa SITE_URL que fan servir les pàgines per ciutat)
 const SITE_URL = ((import.meta.env.VITE_SITE_URL as string | undefined) || ABOUT.site).replace(/\/+$/, '')
@@ -119,6 +121,19 @@ const recipient = ref('') // «A qui l'envies?» (opcional, surt escrit a mà al
 // Enviades: cartes i postals deixades a la bústia (només al dispositiu)
 const sent = ref<SentItem[]>(loadSent())
 const showSent = ref(false)
+// Bústies que l'usuari ha marcat com a «no hi és» (amagades del seu mapa)
+const missing = ref(loadMissing())
+const missingFor = shallowRef<PostboxFeature>()
+const reportState = ref<'idle' | 'sending' | 'sent' | 'failed'>('idle')
+// Amagades per a tothom (prou persones han dit que no hi són) i resposta al meu avís
+const hiddenForAll = shallowRef(new Set<string>())
+const shared = ref<ReportResult | 'far'>()
+fetchHidden().then((set) => {
+  hiddenForAll.value = set
+  if (set.size) refreshPostboxes()
+})
+/** Distància màxima a la bústia perquè l'avís compti per a tothom */
+const REPORT_NEAR_M = 120
 // a l'app nativa, si el WebView ha perdut localStorage, recuperem la còpia del sistema
 loadSentDurable().then((list) => {
   if (list && list.length !== sent.value.length) {
@@ -429,9 +444,12 @@ async function loadVisibleTiles() {
 }
 
 function refreshPostboxes() {
-  features.value = activeStore().features()
-  const src = section.value === 'boxes' ? 'busties' : 'stamps'
-  ;(map.value?.getSource(src) as GeoJSONSource | undefined)?.setData(activeStore().collection())
+  const all = activeStore().features()
+  const boxes = section.value === 'boxes'
+  const hide = (id: string) => missing.value.has(id) || hiddenForAll.value.has(id)
+  features.value = boxes && (missing.value.size || hiddenForAll.value.size) ? all.filter((f) => !hide(f.properties.id)) : all
+  const src = boxes ? 'busties' : 'stamps'
+  ;(map.value?.getSource(src) as GeoJSONSource | undefined)?.setData({ type: 'FeatureCollection', features: features.value })
 }
 
 /** Bústies més properes a un punt (baixa abans les tessel·les del voltant). */
@@ -632,7 +650,8 @@ function onFix(fix: Fix) {
   })
   trackMovement(fix)
 
-  if (snap.remaining < ARRIVED_M) return arrive()
+  // arribes quan queda poc per la ruta o quan ja ets al costat de la bústia (el GPS no és perfecte)
+  if (snap.remaining < ARRIVED_M || distanceMeters(fix, lngLatOf(selected.value!)) < ARRIVED_M) return arrive()
 
   // si et desvies, recalculem (com a molt cada 10 s)
   if (snap.offRoute > REROUTE_AFTER_M && Date.now() - lastReroute > 10000) {
@@ -728,6 +747,8 @@ function confirmPost() {
   }
   sent.value = [item, ...sent.value]
   saveSent(sent.value)
+  if (missing.value.delete(item.box.id)) saveMissing(missing.value) // hi era, al capdavall
+  void sendReport(item.box.id, 'present') // i ho diem: anul·la els «no hi és» anteriors
   justPosted.value = item
 }
 
@@ -763,6 +784,65 @@ function removeSent(item: SentItem) {
 
 function showSentOnMap(item: SentItem) {
   map.value?.flyTo({ center: [item.box.lng, item.box.lat], zoom: 17, padding: sheetPadding() })
+}
+
+// ── «No hi és» ───────────────────────────────────
+function markMissing() {
+  const f = selected.value
+  if (!f) return
+  missing.value.add(f.properties.id)
+  saveMissing(missing.value)
+  stopNavigation()
+  missingFor.value = f
+  reportState.value = 'idle'
+  shared.value = undefined
+  const near = lastFix?.pos
+  select()
+  refreshPostboxes()
+  shareMissing(f, near)
+}
+
+/** Avís compartit: només compta si ets a prop de la bústia (hi has anat de debò). */
+async function shareMissing(f: PostboxFeature, known?: LngLat) {
+  if (!sharedReports) return
+  const me = known ?? (await myPosition().catch(() => undefined))
+  if (!me || distanceMeters(me, lngLatOf(f)) > REPORT_NEAR_M) {
+    shared.value = 'far'
+    return
+  }
+  const res = await sendReport(f.properties.id, 'missing')
+  if (missingFor.value === f) shared.value = res
+  if (res?.hidden) {
+    hiddenForAll.value = new Set([...hiddenForAll.value, f.properties.id])
+  }
+}
+
+async function reportMissing() {
+  const f = missingFor.value
+  if (!f || reportState.value === 'sending') return
+  reportState.value = 'sending'
+  try {
+    const pos = lngLatOf(f)
+    await reportToOsm(f.properties.id, pos, detectCountry(pos) ?? country.value)
+    reportState.value = 'sent'
+  } catch {
+    reportState.value = 'failed'
+  }
+}
+
+function findAnother() {
+  missingFor.value = undefined
+  results.value = []
+  locateMe()
+}
+
+/** «Revisada a OpenStreetMap: març de 2014» i, si fa molt, l'avís que potser ja no hi és */
+function checkedText(p: PostboxFeature['properties']): { text: string; old: boolean } | undefined {
+  if (!p.checked || isShop(p)) return undefined
+  const [y, m] = p.checked.split('-').map(Number)
+  const date = new Date(y, (m || 1) - 1, 1).toLocaleDateString(lang.value, { month: 'long', year: 'numeric' })
+  const years = yearsSince(p.checked) ?? 0
+  return years >= 5 ? { text: t('checkedOld', { n: Math.floor(years) }), old: true } : { text: t('checkedOn', { date }), old: false }
 }
 
 const kindName = (k: MailKind) => t(k === 'letter' ? 'kindLetter' : 'kindPostcard')
@@ -842,7 +922,31 @@ function arrowElement() {
       <div class="airmail" aria-hidden="true" />
       <div class="sheet-body">
         <!-- Navegant -->
-        <template v-if="phase === 'on'">
+        <!-- No hi era -->
+        <template v-if="missingFor">
+          <div class="card-head">
+            <div>
+              <strong>{{ t('missingTitle') }}</strong>
+              <small>{{ t('missingText') }}</small>
+              <small v-if="shared === 'far'" class="checked">{{ t('sharedFar') }}</small>
+              <small v-else-if="shared && shared.hidden" class="checked good-text">{{ t('sharedHidden', { total: shared.threshold }) }}</small>
+              <small v-else-if="shared && shared.count <= 1" class="checked">{{ t('sharedFirst', { total: shared.threshold }) }}</small>
+              <small v-else-if="shared" class="checked">{{ t('sharedCount', { n: shared.count, total: shared.threshold }) }}</small>
+            </div>
+            <button class="ghost" :aria-label="t('close')" @click="missingFor = undefined">✕</button>
+          </div>
+          <p v-if="reportState === 'sent'" class="posted-info"><strong>{{ t('reported') }}</strong></p>
+          <p v-else-if="reportState === 'failed'" class="posted-info">
+            <span>{{ t('reportFailed') }}</span>
+            <a :href="osmNewNoteUrl(lngLatOf(missingFor))" target="_blank" rel="noopener">{{ t('openOsmNote') }} ↗</a>
+          </p>
+          <button v-else class="primary" :disabled="reportState === 'sending'" @click="reportMissing">
+            <span class="primary-stamp" aria-hidden="true">!</span>{{ reportState === 'sending' ? t('reporting') : t('reportOsm') }}
+          </button>
+          <button class="ghost wide" @click="findAnother">{{ t('findAnother') }}</button>
+        </template>
+
+        <template v-else-if="phase === 'on'">
           <div class="nav-summary">
             <span class="denom">{{ formatDistance(remaining) }}</span>
             <span class="meta">
@@ -912,7 +1016,10 @@ function arrowElement() {
             <button class="primary" @click="confirmPost">
               <span class="primary-stamp" aria-hidden="true">✓</span>{{ t('confirmPosted') }}
             </button>
-            <button class="ghost wide" @click="finishPosting()">{{ t('notYet') }}</button>
+            <div class="pair">
+              <button class="ghost" @click="finishPosting()">{{ t('notYet') }}</button>
+              <button class="ghost" @click="markMissing">{{ t('notThere') }}</button>
+            </div>
           </template>
         </template>
 
@@ -929,6 +1036,9 @@ function arrowElement() {
                 {{ placeStatus(selected.properties).text }}
               </span>
               <small v-if="placeWeek(selected.properties)" class="week">{{ placeWeek(selected.properties) }}</small>
+              <small v-if="checkedText(selected.properties)" class="checked" :class="{ old: checkedText(selected.properties)!.old }">
+                {{ checkedText(selected.properties)!.text }}
+              </small>
             </div>
             <button class="ghost" :aria-label="t('close')" @click="select()">✕</button>
           </div>
@@ -951,7 +1061,9 @@ function arrowElement() {
           <a class="gmaps" :href="directionsUrl(lngLatOf(selected), mode)" target="_blank" rel="noopener">
             {{ t('openGoogle') }}
           </a>
+          <a class="gmaps" :href="streetViewUrl(lngLatOf(selected))" target="_blank" rel="noopener">{{ t('streetView') }} ↗</a>
           <button v-if="!selectedIsShop" type="button" class="gmaps" @click="postHereNow">{{ t('postHere') }} ✉</button>
+          <button v-if="!selectedIsShop" type="button" class="gmaps" @click="markMissing">{{ t('notThere') }} ✕</button>
           <a v-if="selectedIsShop" class="gmaps" :href="countryInfo.post.url" target="_blank" rel="noopener">
             {{ t('buyOnline', { post: countryInfo.post.name }) }}
           </a>
@@ -1307,6 +1419,11 @@ button.gmaps { width: 100%; background: none; border: 0; padding: 0; cursor: poi
 .chips button + button { border-left: 1.5px solid var(--ink); }
 .chips button.on { background: var(--ink); color: var(--paper); }
 .chips-label { display: block; margin-bottom: 6px; font-family: var(--font-mono); font-size: 11px; text-transform: uppercase; letter-spacing: .08em; color: var(--ink-soft); }
+.pair { display: grid; grid-template-columns: 1fr 1fr; gap: 8px; margin-top: 10px; }
+.pair .ghost { padding: 11px; }
+.checked { display: block; margin-top: 4px; font-family: var(--font-mono); font-size: 10.5px; color: var(--ink-soft); }
+.checked.old { color: var(--accent); }
+.checked.good-text { color: var(--ink); font-weight: 600; }
 .ghost.wide { width: 100%; margin-top: 10px; padding: 11px; }
 .posted-info { display: flex; flex-direction: column; gap: 4px; margin: 0 0 14px; font-family: var(--font-mono); font-size: 12px; color: var(--ink); }
 .posted-info strong { font-family: var(--font-display); font-size: 16px; }

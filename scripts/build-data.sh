@@ -71,7 +71,8 @@ for entry in "${EXTRACTS[@]}"; do
   # Una sola passada pel mapa per a bústies i llocs de segells (abans eren dues)
   echo "⚙ filtrant bústies i llocs de segells ($name)"
   osmium tags-filter "$pbf" n/amenity=post_box "${STAMP_FILTERS[@]}" -o "$WORK/$name-f.osm.pbf" --overwrite
-  osmium export "$WORK/$name-f.osm.pbf" -f geojson --add-unique-id=type_id \
+  # -a timestamp: data de l'última edició (per saber si fa anys que ningú la revisa)
+  osmium export "$WORK/$name-f.osm.pbf" -f geojson --add-unique-id=type_id -a timestamp \
     -o "$WORK/$name-f.geojson" --overwrite
   INPUTS+=("$WORK/$name-f.geojson")
   STAMP_INPUTS+=("$WORK/$name-f.geojson")

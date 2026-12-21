@@ -1,4 +1,4 @@
-import type { LngLat } from './geo'
+import { distanceMeters, type LngLat } from './geo'
 import { t, type MessageKey } from '../i18n'
 
 /**
@@ -45,7 +45,12 @@ export async function fetchRoute(from: LngLat, to: LngLat, mode: TravelMode): Pr
       location: s.maneuver.location,
     })),
   )
-  return { coordinates: r.geometry.coordinates, distance: r.distance, duration: r.duration, steps }
+  // La ruta acaba al carrer més proper; els últims metres fins a la bústia hi van a peu i en línia recta
+  const coordinates: [number, number][] = [...r.geometry.coordinates]
+  const end = coordinates[coordinates.length - 1]
+  const last = end ? distanceMeters({ lng: end[0], lat: end[1] }, to) : 0
+  if (last > 3) coordinates.push([to.lng, to.lat])
+  return { coordinates, distance: r.distance + last, duration: r.duration + last / 1.3, steps }
 }
 
 const DIR: Record<string, MessageKey> = {
